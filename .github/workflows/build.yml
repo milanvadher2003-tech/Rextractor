@@ -12,14 +12,12 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt pyinstaller
-      - run: pyinstaller --onefile --noconsole --name RHIS_Extractor --collect-all playwright --add-data "extract.js;." rhis_extractor.py
+      # onedir: exe हर बार temp में unzip नहीं होता (VCRUNTIME extract वाला error इसी से आता है)
+      - run: pyinstaller --onedir --noconsole --name RHIS_Extractor --collect-all playwright --add-data "extract.js;." rhis_extractor.py
       - run: |
-          copy config.json dist\config.json
-          copy units.json dist\units.json
+          copy config.json dist\RHIS_Extractor\config.json
+          copy units.json dist\RHIS_Extractor\units.json
       - uses: actions/upload-artifact@v4
         with:
           name: RHIS_Extractor
-          path: |
-            dist/RHIS_Extractor.exe
-            dist/config.json
-            dist/units.json
+          path: dist/RHIS_Extractor
