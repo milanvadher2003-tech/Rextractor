@@ -11,6 +11,7 @@ import json
 import os
 import queue
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -19,8 +20,11 @@ from calendar import monthrange
 from datetime import date, timedelta
 from pathlib import Path
 
-import tkinter as tk
-from tkinter import messagebox, scrolledtext, ttk
+try:                                   # बैकग्राउंड प्रोसेस को GUI लाइब्रेरी नहीं चाहिए
+    import tkinter as tk
+    from tkinter import messagebox, scrolledtext, ttk
+except ImportError:
+    tk = messagebox = scrolledtext = ttk = None
 
 from playwright.async_api import async_playwright
 
@@ -159,17 +163,54 @@ def read_csv_rows(path):
     return rows
 
 
-# ------------------------------------------------------------------ tracker (process.txt + GUI events)
+# ------------------------------------------------------------------ tracker (process.txt + state.json)
+def pid_alive(pid):
+    if not pid:
+        return False
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259          # STILL_ACTIVE
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
 class Tracker:
-    def __init__(self, out_dir, ui_q):
+    """process.txt (live log) + state.json (GUI इसे पढ़कर स्थिति दिखाता है, भले रन अलग प्रोसेस में हो)"""
+
+    def __init__(self, out_dir):
         self.out = out_dir
         self.path = out_dir / "process.txt"
-        self.ui_q = ui_q
+        self.state_path = out_dir / "state.json"
         self.lock = threading.Lock()
         self.total = self.done = self.failed = self.skipped = self.running = 0
+        self.active, self.fatal, self.pid = True, "", os.getpid()
+        self.jobs = {}
+        self._last = 0.0
 
     def pending(self):
         return self.total - self.done - self.skipped - self.failed
+
+    def save(self, force=False):
+        now = time.time()
+        if not force and now - self._last < 1.5:
+            return
+        self._last = now
+        st = {"pid": self.pid, "active": self.active, "fatal": self.fatal, "total": self.total,
+              "done": self.done, "skipped": self.skipped, "failed": self.failed, "running": self.running,
+              "updated": time.strftime("%Y-%m-%d %H:%M:%S"), "jobs": self.jobs}
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.state_path)
 
     def line(self, msg):
         with self.lock:
@@ -178,11 +219,20 @@ class Tracker:
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(s + "\n")
                 f.flush()
-            self.ui_q.put(("log", s))
-            self.ui_q.put(("counts", self.total, self.done + self.skipped, self.failed, self.running))
+            self.save()
+
+    def add_job(self, jid, unit, period):
+        self.jobs[jid] = [unit, period, "⏳ कतार में", "", ""]
 
     def job(self, jid, status, rows="", secs=""):
-        self.ui_q.put(("job", jid, status, rows, secs))
+        j = self.jobs.get(jid)
+        if j:
+            j[2], j[3], j[4] = status, rows, secs
+        self.save()
+
+    def finish(self):
+        self.active = False
+        self.save(force=True)
 
 
 # ------------------------------------------------------------------ browser actions
@@ -362,12 +412,13 @@ async def run_all(cfg, user, pwd, plan, sessions, tr, stop):
                          "month": a.strftime("%Y-%m"),
                          "path": out / f"invoice_{safe(u['name'])}_{a.isoformat()}_to_{b.isoformat()}.csv"})
     tr.total = len(jobs)
+    tr.save(force=True)
     tr.line(f"===== नया रन शुरू: {len(plan)} unit, {len(jobs)} jobs, {sessions} सेशन एक साथ =====")
 
     jq = asyncio.Queue()
     collected, failed = [], []
     for j in jobs:
-        tr.ui_q.put(("job_add", j["id"], j["unit"]["name"], f"{j['start']} → {j['end']}"))
+        tr.add_job(j["id"], j["unit"]["name"], f"{j['start']} → {j['end']}")
         if j["path"].exists() and j["path"].stat().st_size > 50:
             collected.extend(read_csv_rows(j["path"]))
             tr.skipped += 1
@@ -399,6 +450,16 @@ async def run_all(cfg, user, pwd, plan, sessions, tr, stop):
                 pass
 
         wtask = asyncio.ensure_future(watcher())
+
+        async def flagwatch():                      # GUI का Stop बटन output\\stop.flag बनाता है
+            while not stop.is_set():
+                if (out / "stop.flag").exists():
+                    tr.line("⏹ Stop संकेत मिला, रोक रहा हूँ…")
+                    stop.set()
+                    return
+                await asyncio.sleep(2)
+
+        flagtask = asyncio.ensure_future(flagwatch())
 
         async def worker(wid):
             ctx = page = None
@@ -477,6 +538,7 @@ async def run_all(cfg, user, pwd, plan, sessions, tr, stop):
         n = max(1, min(sessions, jq.qsize() or 1))
         await asyncio.gather(*[worker(i) for i in range(n)], return_exceptions=True)
         wtask.cancel()
+        flagtask.cancel()
         if not stop.is_set():
             try: await browser.close()
             except Exception: pass
@@ -524,6 +586,44 @@ async def discover_async(cfg, user, pwd, path):
         await browser.close()
 
 
+# ------------------------------------------------------------------ background run
+def bg_main(plan_path):
+    """अलग (बिना विंडो वाले) प्रोसेस में पूरा रन। GUI बंद होने पर भी यह चलता रहता है।"""
+    spec = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    out = Path(spec["out"])
+    out.mkdir(exist_ok=True)
+    tr = Tracker(out)
+    tr.save(force=True)
+    pwd = os.environ.pop("RHIS_PWD", "")
+    cfg = load_cfg()
+    stop = threading.Event()
+    try:
+        (out / "stop.flag").unlink()
+    except FileNotFoundError:
+        pass
+    plan = [(x["unit"], date.fromisoformat(x["start"]), date.fromisoformat(x["end"])) for x in spec["plan"]]
+    try:
+        asyncio.run(run_all(cfg, spec["user"], pwd, plan, spec["sessions"], tr, stop))
+    except Exception as e:
+        tr.fatal = str(e)
+        tr.line("❌ गंभीर एरर: " + str(e))
+        (out / "error.txt").write_text(traceback.format_exc(), encoding="utf-8")
+    finally:
+        tr.finish()
+
+
+def tail(path, n=14):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 12000))
+            data = f.read().decode("utf-8", errors="ignore")
+        return data.splitlines()[-n:]
+    except Exception:
+        return []
+
+
 # ------------------------------------------------------------------ GUI
 class App:
     def __init__(self, root):
@@ -531,13 +631,18 @@ class App:
         self.cfg = load_cfg()
         self.units = load_units()
         self.ui_q = queue.Queue()
-        self.stop = threading.Event()
-        self.busy = False
+        self.disc_busy = False
+        self.bg_alive = False
         self.out = APP_DIR / self.cfg["output_dir"]
+        self.row_cache = {}
+        self.log_sig = None
+        self.shown_fatal = ""
         root.title("RHIS Extractor — Shalby")
-        root.geometry("1180x880")
+        root.geometry("1180x900")
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.build()
         self.poll()
+        self.poll_state()
 
     def build(self):
         r = self.root
@@ -579,19 +684,22 @@ class App:
             self.rows.append((u, v, f, t))
 
         act = ttk.Frame(r); act.pack(fill="x", padx=10, pady=6)
-        self.b_start = ttk.Button(act, text="▶ Start", command=self.start); self.b_start.pack(side="left")
+        self.b_start = ttk.Button(act, text="▶ Start (बैकग्राउंड में)", command=self.start); self.b_start.pack(side="left")
         self.b_stop = ttk.Button(act, text="⏹ Stop", command=self.on_stop, state="disabled"); self.b_stop.pack(side="left", padx=6)
         ttk.Button(act, text="📂 output फ़ोल्डर", command=self.open_out).pack(side="left", padx=6)
         ttk.Button(act, text="📄 process.txt खोलो", command=self.open_log).pack(side="left")
         self.b_disc = ttk.Button(act, text="🔍 Discover (unit जानकारी)", command=self.discover); self.b_disc.pack(side="right")
+        ttk.Label(r, text="Start के बाद यह ऐप बंद कर सकते हो — काम बैकग्राउंड में चलता रहेगा। "
+                          "बस PC चालू रहे, sleep/log-off/shutdown न हो। दोबारा खोलने पर स्थिति यहीं दिखेगी।",
+                  foreground="#1d4ed8").pack(anchor="w", padx=12)
 
         self.lbl = ttk.Label(r, text="तैयार")
-        self.lbl.pack(anchor="w", padx=12)
+        self.lbl.pack(anchor="w", padx=12, pady=(4, 0))
         self.pb = ttk.Progressbar(r, mode="determinate"); self.pb.pack(fill="x", padx=10, pady=(2, 6))
 
         cols = ("unit", "period", "status", "rows", "time")
         self.tree = ttk.Treeview(r, columns=cols, show="headings", height=11)
-        for c, t, w in (("unit", "Unit", 110), ("period", "तारीख़ सीमा", 220), ("status", "स्थिति", 140),
+        for c, t, w in (("unit", "Unit", 130), ("period", "तारीख़ सीमा", 220), ("status", "स्थिति", 140),
                         ("rows", "रो", 80), ("time", "समय", 80)):
             self.tree.heading(c, text=t); self.tree.column(c, width=w, anchor="w")
         self.tree.tag_configure("done", foreground="#15803d")
@@ -617,7 +725,8 @@ class App:
 
     def open_out(self):
         self.out.mkdir(exist_ok=True)
-        os.startfile(self.out) if os.name == "nt" else None
+        if os.name == "nt":
+            os.startfile(self.out)
 
     def open_log(self):
         p = self.out / "process.txt"
@@ -626,19 +735,19 @@ class App:
         else:
             messagebox.showinfo("process.txt", "अभी process.txt नहीं बनी (Start के बाद बनेगी)।")
 
-    def add_log(self, s):
+    def set_log(self, lines):
         self.logbox.configure(state="normal")
-        self.logbox.insert("end", s + "\n")
+        self.logbox.delete("1.0", "end")
+        self.logbox.insert("end", "\n".join(lines))
         self.logbox.see("end")
         self.logbox.configure(state="disabled")
 
-    def set_busy(self, b):
-        self.busy = b
-        self.b_start.configure(state="disabled" if b else "normal")
-        self.b_disc.configure(state="disabled" if b else "normal")
-        self.b_stop.configure(state="normal" if b else "disabled")
+    def refresh_buttons(self):
+        idle = not self.bg_alive and not self.disc_busy
+        self.b_start.configure(state="normal" if idle else "disabled")
+        self.b_disc.configure(state="normal" if idle else "disabled")
+        self.b_stop.configure(state="normal" if self.bg_alive else "disabled")
 
-    # ---- actions
     def creds(self):
         u, p = self.e_user.get().strip(), self.e_pwd.get()
         if not u or not p:
@@ -646,6 +755,7 @@ class App:
             return None
         return u, p
 
+    # ---- actions
     def start(self):
         c = self.creds()
         if not c:
@@ -664,35 +774,56 @@ class App:
         if not plan:
             messagebox.showwarning("Unit", "कम से कम एक unit चुनो।"); return
         total_jobs = sum(len(segments(s, e)) for _, s, e in plan)
-        if not messagebox.askyesno("पक्का?", f"{len(plan)} unit, कुल {total_jobs} महीने-jobs चलेंगे।\nशुरू करें?"):
+        if not messagebox.askyesno("पक्का?", f"{len(plan)} unit, कुल {total_jobs} महीने-jobs बैकग्राउंड में चलेंगे।\n"
+                                             "शुरू करने के बाद आप यह ऐप बंद कर सकते हो।\n\nशुरू करें?"):
             return
         self.out.mkdir(exist_ok=True)
-        self.tree.delete(*self.tree.get_children())
-        self.stop.clear()
-        self.tr = Tracker(self.out, self.ui_q)
-        self.set_busy(True)
-        threading.Thread(target=self.runner, args=(c[0], c[1], plan, max(1, min(20, int(self.sess.get())))),
-                         daemon=True).start()
+        for old in ("state.json", "stop.flag"):
+            try:
+                (self.out / old).unlink()
+            except FileNotFoundError:
+                pass
+        spec = {"user": c[0], "sessions": max(1, min(20, int(self.sess.get()))), "out": str(self.out),
+                "plan": [{"unit": u, "start": s.isoformat(), "end": e.isoformat()} for u, s, e in plan]}
+        plan_path = self.out / "plan.json"          # पासवर्ड इसमें नहीं लिखा जाता
+        plan_path.write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
 
-    def runner(self, user, pwd, plan, sessions):
+        env = os.environ.copy()
+        env["RHIS_PWD"] = c[1]
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"   # exe अपने ही exe को चलाए तो नई temp-डायरेक्टरी ले
+        env.pop("_MEIPASS2", None)
+        cmd = [sys.executable, "--bg", str(plan_path)] if FROZEN else \
+              [sys.executable, str(Path(__file__).resolve()), "--bg", str(plan_path)]
+        kw = dict(env=env, cwd=str(APP_DIR), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL, close_fds=True)
+        if os.name == "nt":
+            kw["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000   # DETACHED | NEW_GROUP | NO_WINDOW
+        else:
+            kw["start_new_session"] = True
         try:
-            asyncio.run(run_all(self.cfg, user, pwd, plan, sessions, self.tr, self.stop))
+            subprocess.Popen(cmd, **kw)
         except Exception as e:
-            self.tr.line("❌ गंभीर एरर: " + str(e))
-            (self.out / "error.txt").write_text(traceback.format_exc(), encoding="utf-8")
-            self.ui_q.put(("fatal", str(e)))
-        finally:
-            self.ui_q.put(("finished",))
+            messagebox.showerror("एरर", f"बैकग्राउंड रन शुरू नहीं हुआ: {e}")
+            return
+        self.row_cache.clear()
+        self.tree.delete(*self.tree.get_children())
+        self.shown_fatal = ""
+        self.lbl.configure(text="बैकग्राउंड रन शुरू हो रहा है…")
+        self.bg_alive = True
+        self.refresh_buttons()
 
     def on_stop(self):
-        if messagebox.askyesno("Stop", "रोकें? चल रहे jobs अधूरे छूट जाएँगे (बने हुए सुरक्षित हैं)।"):
-            self.stop.set()
+        if messagebox.askyesno("Stop", "रोकें? चल रहे jobs अधूरे छूट जाएँगे (बने हुए महीने सुरक्षित हैं)।"):
+            self.out.mkdir(exist_ok=True)
+            (self.out / "stop.flag").write_text("stop", encoding="utf-8")
+            self.lbl.configure(text="Stop संकेत भेज दिया, रुकने में थोड़ा समय लगेगा…")
 
     def discover(self):
         c = self.creds()
         if not c:
             return
-        self.set_busy(True); self.b_stop.configure(state="disabled")
+        self.disc_busy = True
+        self.refresh_buttons()
         path = APP_DIR / "discover.txt"
 
         def go():
@@ -705,36 +836,73 @@ class App:
                 self.ui_q.put(("finished",))
         threading.Thread(target=go, daemon=True).start()
 
-    # ---- UI event loop
+    def on_close(self):
+        if self.bg_alive:
+            messagebox.showinfo("बैकग्राउंड रन चालू है",
+                                "ऐप बंद करने पर भी रन चलता रहेगा।\nस्थिति के लिए output\\process.txt देखो, "
+                                "या यह ऐप दोबारा खोलो।\n\nध्यान रहे: PC sleep/log-off/shutdown न हो।")
+        self.root.destroy()
+
+    # ---- state.json से स्थिति दिखाना (बैकग्राउंड रन अलग प्रोसेस में है)
+    def poll_state(self):
+        try:
+            st = None
+            try:
+                st = json.loads((self.out / "state.json").read_text(encoding="utf-8"))
+            except Exception:
+                pass
+            alive = False
+            if st:
+                alive = bool(st.get("active")) and pid_alive(st.get("pid"))
+                total, done, failed = st["total"], st["done"] + st["skipped"], st["failed"]
+                self.pb.configure(maximum=max(total, 1), value=done + failed)
+                msg = (f"कुल {total} | पूरा {done} | बाकी {total - done - failed} | "
+                       f"चल रहे {st['running']} | fail {failed} | अपडेट {st['updated']}")
+                if st.get("active") and not alive:
+                    msg += "  ⚠️ बैकग्राउंड रन अचानक रुक गया (PC बंद/log-off?) — दोबारा Start करो"
+                elif not st.get("active"):
+                    msg += "  ✔ रन ख़त्म"
+                self.lbl.configure(text=msg)
+                for jid, (unit, period, status, rows, secs) in st["jobs"].items():
+                    vals = (unit, period, status, rows, secs)
+                    if self.row_cache.get(jid) == vals:
+                        continue
+                    tag = "done" if status[:1] in ("✅", "⏭") else "fail" if status[:1] == "❌" else "run"
+                    if jid in self.row_cache:
+                        self.tree.item(jid, values=vals, tags=(tag,))
+                    else:
+                        self.tree.insert("", "end", iid=jid, values=vals, tags=(tag,))
+                    self.row_cache[jid] = vals
+                fatal = st.get("fatal") or ""
+                if fatal and fatal != self.shown_fatal:
+                    self.shown_fatal = fatal
+                    messagebox.showerror("एरर", fatal)
+            lp = self.out / "process.txt"
+            if lp.exists():
+                sig = (lp.stat().st_mtime, lp.stat().st_size)
+                if sig != self.log_sig:
+                    self.log_sig = sig
+                    self.set_log(tail(lp))
+            self.bg_alive = alive
+            self.refresh_buttons()
+        except Exception:
+            pass
+        self.root.after(2000, self.poll_state)
+
     def poll(self):
         try:
             while True:
                 ev = self.ui_q.get_nowait()
-                k = ev[0]
-                if k == "log":
-                    self.add_log(ev[1])
-                elif k == "counts":
-                    _, total, done, failed, running = ev
-                    self.pb.configure(maximum=max(total, 1), value=done + failed)
-                    self.lbl.configure(text=f"कुल {total} | पूरा {done} | बाकी {total - done - failed} | "
-                                            f"चल रहे {running} | fail {failed}")
-                elif k == "job_add":
-                    self.tree.insert("", "end", iid=ev[1], values=(ev[2], ev[3], "⏳ कतार में", "", ""))
-                elif k == "job":
-                    _, jid, st, rows, secs = ev
-                    if self.tree.exists(jid):
-                        tag = "done" if st.startswith("✅") or st.startswith("⏭") else "fail" if st.startswith("❌") else "run"
-                        cur = self.tree.item(jid, "values")
-                        self.tree.item(jid, values=(cur[0], cur[1], st, rows, secs), tags=(tag,))
-                elif k == "fatal":
+                if ev[0] == "fatal":
                     messagebox.showerror("एरर", ev[1])
-                elif k == "info":
+                elif ev[0] == "info":
                     messagebox.showinfo("हो गया", ev[1])
-                elif k == "finished":
-                    self.set_busy(False)
+                elif ev[0] == "finished":
+                    self.disc_busy = False
+                    self.refresh_buttons()
         except queue.Empty:
             pass
-        self.root.after(200, self.poll)
+        self.root.after(300, self.poll)
 
 
 def main():
@@ -748,4 +916,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) >= 3 and sys.argv[1] == "--bg":
+        bg_main(sys.argv[2])
+    else:
+        main()
