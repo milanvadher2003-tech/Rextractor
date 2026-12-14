@@ -51,7 +51,17 @@ DEFAULT_CFG = {
     "retries": 3,
     "browser_channel": "chrome",   # "chrome" या "msedge"
     "output_dir": "output",
-    "job_timeout_min": 45,         # एक job इससे ज़्यादा अटके तो रोककर दोबारा कोशिश
+    # ---- इंतज़ार की सेटिंग (सर्वर धीमा हो तो बढ़ाओ) ----
+    "search_wait_sec": 90,         # Search दबाने के बाद टेबल बदलने का इंतज़ार
+    "page_wait_sec": 60,           # पेज बदलने के क्लिक के बाद टेबल बदलने का इंतज़ार
+    "late_wait_sec": 90,           # टेबल न बदले तो देर से बदलने का अतिरिक्त इंतज़ार
+    "page2_retries": 6,            # पेज 2 खुलने की कोशिशें
+    "none_wait_sec": 5,            # पेज 2 का लिंक न दिखे तो हर बार इतना रुकना
+    "verify_tries": 8,             # हर पेज की जाँच / दोबारा खींचने की कोशिशें
+    "fetch_tries": 5,              # पेज और invoice रिक्वेस्ट की कोशिशें
+    "nav_timeout_sec": 120,        # पोर्टल का पेज खुलने का इंतज़ार (Playwright)
+    "stall_min": 20,               # इतने मिनट कोई progress न बदले तो job अटका माना जाएगा
+    "job_timeout_min": 720,        # एक job की कुल अधिकतम समय सीमा (बड़े महीनों के लिए काफ़ी लंबी)
     "dept_match": "billing",       # unit बदलने पर Department में जिस नाम का हिस्सा चुनना है
     "selectors": {
         "branch": '[id="updatePreSettings:preferencesBranch"]',
@@ -257,7 +267,8 @@ async def login(page, cfg, user, pwd):
 
 async def open_list(page, cfg):
     await page.goto(cfg["base_url"] + LIST_URL_PATH, wait_until="load")
-    await page.wait_for_selector(f'[id="{PREFIX}commonSearchButton1"]', timeout=30000, state="attached")
+    await page.wait_for_selector(f'[id="{PREFIX}commonSearchButton1"]',
+                                 timeout=cfg["nav_timeout_sec"] * 1000, state="attached")
 
 
 async def read_select(page, selector):
@@ -365,28 +376,47 @@ async def ensure_filters(page):
             raise RuntimeError(f"फ़िल्टर row {idx+1} में '{op}' सेट नहीं हुआ")
 
 
-async def heartbeat(page, tr, tag):
-    """हर 30 सेकंड में पेज के अंदर का progress process.txt में लिखता है"""
-    last = None
-    while True:
-        await asyncio.sleep(30)
-        try:
-            p = await page.evaluate("window.__prog || null")
-        except Exception:
-            continue
-        if not p or p == last:
-            continue
-        last = p
-        st = p.get("stage")
-        if st == "search":
-            msg = "Search चल रहा है"
-        elif st == "list":
-            msg = f"लिस्ट पढ़ रहा: पेज {p.get('page')}, अब तक {p.get('rows')} रो"
-        elif st == "invoices":
-            msg = f"invoice पेज: {p.get('done')}/{p.get('total')}"
-        else:
-            msg = str(p)
-        tr.line(f"… {tag}: {msg}")
+WATCH_POLL = 10
+
+
+def fmt_prog(p):
+    st = p.get("stage")
+    if st == "search":
+        return "Search चल रहा है"
+    if st == "list":
+        return f"लिस्ट पढ़ रहा: पेज {p.get('page')}, अब तक {p.get('rows')} रो"
+    if st == "invoices":
+        return f"invoice पेज: {p.get('done')}/{p.get('total')}"
+    return str(p)
+
+
+async def run_watched(page, cfg, job, loc, tr, tag):
+    """job चलाता है; progress हर 30 सेकंड में लिखता है; कुछ बदले ही नहीं (stall) तो रोक देता है"""
+    task = asyncio.ensure_future(run_job(page, cfg, job, loc))
+    t0 = last_change = time.time()
+    last, logged = None, None
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=WATCH_POLL)
+            if done:
+                return task.result()
+            now = time.time()
+            try:
+                p = await page.evaluate("window.__prog || null")
+            except Exception:
+                p = last
+            if p != last:
+                last, last_change = p, now
+            if p and p != logged and (logged is None or now - getattr(run_watched, "_t", 0) >= 30):
+                tr.line(f"… {tag}: {fmt_prog(p)}")
+                logged, run_watched._t = p, now
+            if now - last_change > cfg["stall_min"] * 60:
+                raise asyncio.TimeoutError(f"{cfg['stall_min']} मिनट से कोई progress नहीं बदला")
+            if now - t0 > cfg["job_timeout_min"] * 60:
+                raise asyncio.TimeoutError("job की कुल समय सीमा पार")
+    finally:
+        if not task.done():
+            task.cancel()
 
 
 async def run_job(page, cfg, job, expected_loc):
@@ -398,7 +428,10 @@ async def run_job(page, cfg, job, expected_loc):
     return await page.evaluate(JS_CODE, {
         "START_DATE": job["start"], "END_DATE": job["end"],
         "WORKERS": cfg["invoice_workers"], "PAGE_CONC": cfg["parallel_pages"],
-        "PHONE_ONLY": cfg["phone_only"], "SEARCH_WAIT_SEC": 30})
+        "PHONE_ONLY": cfg["phone_only"], "SEARCH_WAIT_SEC": cfg["search_wait_sec"],
+        "PAGE_WAIT_SEC": cfg["page_wait_sec"], "LATE_WAIT_SEC": cfg["late_wait_sec"],
+        "PAGE2_RETRIES": cfg["page2_retries"], "NONE_WAIT_SEC": cfg["none_wait_sec"],
+        "VERIFY_TRIES": cfg["verify_tries"], "FETCH_TRIES": cfg["fetch_tries"]})
 
 
 # ------------------------------------------------------------------ main async runner
@@ -419,14 +452,17 @@ async def run_all(cfg, user, pwd, plan, sessions, tr, stop):
     collected, failed = [], []
     for j in jobs:
         tr.add_job(j["id"], j["unit"]["name"], f"{j['start']} → {j['end']}")
-        if j["path"].exists() and j["path"].stat().st_size > 50:
+        if j["path"].exists() and j["path"].with_suffix(".ok").exists() and j["path"].stat().st_size > 50:
             collected.extend(read_csv_rows(j["path"]))
             tr.skipped += 1
             tr.job(j["id"], "⏭ पहले से बना")
         else:
             jq.put_nowait(j)
     if tr.skipped:
-        tr.line(f"{tr.skipped} jobs पहले से बने हुए थे, छोड़ दिए")
+        tr.line(f"{tr.skipped} jobs पहले से जाँचे हुए बने थे, छोड़ दिए")
+    legacy = sum(1 for j in jobs if j["path"].exists() and not j["path"].with_suffix(".ok").exists())
+    if legacy:
+        tr.line(f"ℹ️ {legacy} पुरानी बिना-जाँच वाली फ़ाइलें मिलीं, उन्हें दोबारा चलाया जाएगा")
 
     async with async_playwright() as pw:
         browser = await launch(pw, cfg, headless=True)
@@ -485,7 +521,7 @@ async def run_all(cfg, user, pwd, plan, sessions, tr, stop):
                                     except Exception: pass
                                 ctx = await browser.new_context(viewport={"width": 1400, "height": 900})
                                 page = await ctx.new_page()
-                                page.set_default_timeout(60000)
+                                page.set_default_timeout(cfg["nav_timeout_sec"] * 1000)
                                 page.on("dialog", lambda d: asyncio.ensure_future(d.accept()))
                                 await login(page, cfg, user, pwd)
                                 logged, current_unit = True, None
@@ -494,12 +530,7 @@ async def run_all(cfg, user, pwd, plan, sessions, tr, stop):
                                 current_unit = job["unit"]["name"]
                                 tr.line(f"🏥 [S{wid+1}] unit सेट: {job['unit']['name']} ({detail})")
                             t0 = time.time()
-                            hb = asyncio.ensure_future(heartbeat(page, tr, tag))
-                            try:
-                                res = await asyncio.wait_for(run_job(page, cfg, job, loc),
-                                                             timeout=cfg["job_timeout_min"] * 60)
-                            finally:
-                                hb.cancel()
+                            res = await run_watched(page, cfg, job, loc, tr, tag)
                             if res.get("error"):
                                 raise RuntimeError(res["error"])
                             if res.get("incomplete"):
@@ -508,6 +539,11 @@ async def run_all(cfg, user, pwd, plan, sessions, tr, stop):
                             for r in rows:
                                 r["Unit"], r["Month"] = job["unit"]["name"], job["month"]
                             write_csv(job["path"], rows, COLS_ALL)
+                            job["path"].with_suffix(".ok").write_text(
+                                json.dumps({"rows": len(rows), "single10": bool(res.get("single10")),
+                                            "finished": time.strftime("%Y-%m-%d %H:%M:%S")}), encoding="utf-8")
+                            if res.get("single10"):
+                                tr.line(f"⚠️ {tag}: ठीक 10 रो — पेज 2 का लिंक नहीं मिला, एक बार जाँच लेना")
                             collected.extend(rows)
                             secs = time.time() - t0
                             tr.running -= 1; tr.done += 1; ok = True
