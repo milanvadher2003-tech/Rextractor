@@ -1,0 +1,10 @@
+{
+  "base_url": "http://10.20.0.5",
+  "sessions": 6,
+  "invoice_workers": 6,
+  "parallel_pages": 6,
+  "phone_only": false,
+  "retries": 3,
+  "browser_channel": "chrome",
+  "output_dir": "output"
+}

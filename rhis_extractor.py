@@ -1,0 +1,645 @@
+"""
+RHIS Parallel Extractor v2 (GUI)
+--------------------------------
+- लॉगिन + unit चुनना + unit-वार तारीख़ सीमा, सब एक विंडो में
+- हर महीना अलग session (अलग लॉगिन) में, headless Chrome, कई एक साथ
+- output/process.txt में live log (कितना हुआ, कितना बाकी)
+"""
+import asyncio
+import csv
+import json
+import os
+import queue
+import re
+import sys
+import threading
+import time
+import traceback
+from calendar import monthrange
+from datetime import date, timedelta
+from pathlib import Path
+
+import tkinter as tk
+from tkinter import messagebox, scrolledtext, ttk
+
+from playwright.async_api import async_playwright
+
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w")
+
+# ------------------------------------------------------------------ paths / config
+FROZEN = getattr(sys, "frozen", False)
+APP_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
+RES_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
+JS_CODE = (RES_DIR / "extract.js").read_text(encoding="utf-8")
+
+LIST_URL_PATH = "/rhis/pf/invoiceBillingListForm/view/invoiceList/"
+PREFIX = "patientInvoicesListPage:searchTable1:"
+
+DEFAULT_CFG = {
+    "base_url": "http://10.20.0.5",
+    "sessions": 6,                 # एक साथ चलने वाले सेशन (GUI में बदल सकते हो)
+    "invoice_workers": 6,
+    "parallel_pages": 6,
+    "phone_only": False,
+    "retries": 3,
+    "browser_channel": "chrome",   # "chrome" या "msedge"
+    "output_dir": "output",
+    "selectors": {
+        "location": '[id="updatePreSettings:preferencesLocation"]',
+        "update_btn": '[id="updatePreSettings:updateCmdNew"]',
+    },
+}
+DEFAULT_UNITS = ["Jaipur", "Indore", "Surat", "Mohali", "Vapi", "Jabalpur", "Krishna", "Naroda", "SG"]
+
+COLS_ALL = ["Unit", "Month", "Page", "Row", "InvoiceId", "InvoiceNo", "VisitNo", "InvoiceDate", "ListStatus",
+            "PatientName", "MRN", "Gender", "Sponsor", "Phone", "Phone10", "Age", "CurrentVisit", "PatientType",
+            "Tariff", "InvoiceStatus", "TotalInvoiceAmount", "PatientPayable", "CollectedAmount",
+            "InvoiceBalance", "TotalDeposit", "ServiceNames", "Consultant", "Note"]
+COLS_UNIQ = ["Unit", "PatientName", "MRN", "Gender", "Age", "Phone", "Phone10"]
+
+
+def load_cfg():
+    cfg = json.loads(json.dumps(DEFAULT_CFG))
+    p = APP_DIR / "config.json"
+    if p.exists():
+        user = json.loads(p.read_text(encoding="utf-8"))
+        sel = user.pop("selectors", {})
+        cfg.update(user)
+        cfg["selectors"].update(sel)
+    return cfg
+
+
+def load_units():
+    p = APP_DIR / "units.json"
+    if p.exists():
+        return json.loads(p.read_text(encoding="utf-8"))
+    return [{"name": n} for n in DEFAULT_UNITS]
+
+
+# ------------------------------------------------------------------ dates
+def parse_dmy(s):
+    d, m, y = re.split(r"[-/.]", s.strip())
+    return date(int(y), int(m), int(d))
+
+
+def segments(start, end):
+    """तारीख़ सीमा को कैलेंडर-महीनों में तोड़ना (पहला/आख़िरी महीना आंशिक हो सकता है)"""
+    end = min(end, date.today())
+    out, cur = [], start
+    while cur <= end:
+        last = date(cur.year, cur.month, monthrange(cur.year, cur.month)[1])
+        out.append((cur, min(last, end)))
+        cur = last + timedelta(days=1)
+    return out
+
+
+# ------------------------------------------------------------------ CSV
+def q(v):
+    x = "" if v is None else str(v)
+    if re.match(r"^[=+@\-\t\r]", x) and not re.match(r"^-?\d+(\.\d+)?$", x):
+        x = "'" + x
+    return '"' + x.replace('"', '""') + '"'
+
+
+def write_csv(path, rows, cols):
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        f.write(",".join(cols) + "\n")
+        for r in rows:
+            f.write(",".join(
+                f'="{r[c]}"' if c in ("Phone", "Phone10") and r.get(c) else q(r.get(c))
+                for c in cols) + "\n")
+
+
+def read_csv_rows(path):
+    import csv as _csv
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = list(_csv.DictReader(f))
+    for r in rows:
+        for c in ("Phone", "Phone10"):
+            if (r.get(c) or "").startswith('="'):
+                r[c] = r[c][2:-1]
+    return rows
+
+
+# ------------------------------------------------------------------ tracker (process.txt + GUI events)
+class Tracker:
+    def __init__(self, out_dir, ui_q):
+        self.out = out_dir
+        self.path = out_dir / "process.txt"
+        self.ui_q = ui_q
+        self.lock = threading.Lock()
+        self.total = self.done = self.failed = self.skipped = self.running = 0
+
+    def pending(self):
+        return self.total - self.done - self.skipped - self.failed
+
+    def line(self, msg):
+        with self.lock:
+            s = (f"{time.strftime('%Y-%m-%d %H:%M:%S')} | पूरा {self.done + self.skipped}/{self.total}"
+                 f" | बाकी {self.pending()} | चल रहे {self.running} | fail {self.failed} | {msg}")
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(s + "\n")
+                f.flush()
+            self.ui_q.put(("log", s))
+            self.ui_q.put(("counts", self.total, self.done + self.skipped, self.failed, self.running))
+
+    def job(self, jid, status, rows="", secs=""):
+        self.ui_q.put(("job", jid, status, rows, secs))
+
+
+# ------------------------------------------------------------------ browser actions
+async def launch(pw, cfg, headless=True):
+    for ch in (cfg["browser_channel"], "chrome", "msedge"):
+        try:
+            return await pw.chromium.launch(channel=ch, headless=headless)
+        except Exception:
+            continue
+    raise RuntimeError("Chrome/Edge नहीं मिला। कंप्यूटर में Google Chrome इंस्टॉल होना चाहिए।")
+
+
+async def login(page, cfg, user, pwd):
+    await page.goto(f"{cfg['base_url']}/rhis/Login.jsf", wait_until="domcontentloaded")
+    await page.fill("#j_username", user)
+    await page.fill('input[name="j_password"]', pwd)
+    await page.click('input[name="Login"]')
+    await page.wait_for_load_state("load")
+    if "Login.jsf" in page.url:
+        raise RuntimeError("लॉगिन नहीं हुआ (यूज़रनेम/पासवर्ड जाँचो)")
+
+
+async def open_list(page, cfg):
+    await page.goto(cfg["base_url"] + LIST_URL_PATH, wait_until="load")
+    await page.wait_for_selector(f'[id="{PREFIX}commonSearchButton1"]', timeout=30000, state="attached")
+
+
+async def read_location(page, cfg):
+    return await page.evaluate(
+        """(sel) => { const s = document.querySelector(sel); if (!s) return null;
+            return { value: s.value, options: [...s.options].map(o => ({v: o.value, t: o.text.trim()})) }; }""",
+        cfg["selectors"]["location"])
+
+
+def pick_option(unit, options):
+    if unit.get("location"):
+        for o in options:
+            if o["v"] == str(unit["location"]):
+                return o
+    needle = (unit.get("match") or unit["name"]).lower()
+    hits = [o for o in options if needle in o["t"].lower()]
+    if len(hits) == 1:
+        return hits[0]
+    raise RuntimeError(f"unit '{unit['name']}' dropdown में {'नहीं मिला' if not hits else 'कई बार मिला'} "
+                       f"(options: {[o['t'] for o in options][:12]}) — units.json में 'location' ID डालो")
+
+
+async def switch_unit(page, cfg, unit):
+    """unit बदलकर उसकी location value लौटाता है"""
+    await open_list(page, cfg)
+    info = await read_location(page, cfg)
+    if not info:
+        raise RuntimeError("Location dropdown नहीं मिला — 'Discover' बटन चलाकर selectors ठीक करो")
+    target = pick_option(unit, info["options"])
+    if info["value"] != target["v"]:
+        await page.evaluate(
+            """([sel, v]) => { const s = document.querySelector(sel); s.value = v;
+                s.dispatchEvent(new Event('change', {bubbles: true})); }""",
+            [cfg["selectors"]["location"], target["v"]])
+        await page.wait_for_timeout(2500)
+        await page.evaluate("(sel) => document.querySelector(sel).click()", cfg["selectors"]["update_btn"])
+        await page.wait_for_timeout(3000)
+    await open_list(page, cfg)
+    again = await read_location(page, cfg)
+    if not again or again["value"] != target["v"]:
+        raise RuntimeError(f"unit बदला नहीं ({unit['name']}): चुना {target['v']}, अभी {again and again['value']}")
+    return target["v"]
+
+
+async def ensure_filters(page):
+    for idx, op in ((0, ">="), (1, "<=")):
+        pid = f'[id="{PREFIX}{idx}:propertyField1"]'
+        val = await page.evaluate("(s)=>document.querySelector(s)?.value", pid)
+        if val != "invoice.createdDatetime":
+            await page.evaluate(
+                """(s) => { const e = document.querySelector(s); e.value = 'invoice.createdDatetime';
+                    e.dispatchEvent(new Event('change', {bubbles: true})); }""", pid)
+            await page.wait_for_timeout(2500)
+            val = await page.evaluate("(s)=>document.querySelector(s)?.value", pid)
+            if val != "invoice.createdDatetime":
+                raise RuntimeError(f"फ़िल्टर row {idx+1} में 'Invoice Date' सेट नहीं हुआ (अभी: {val})")
+        ok = await page.evaluate(
+            """([p, op]) => { const sels = [...document.querySelectorAll('select')]
+                .filter(s => s.name && s.name.startsWith(p) && [...s.options].some(o => o.value === op));
+                if (!sels.length) return null;
+                const s = sels[0];
+                if (s.value !== op) { s.value = op; s.dispatchEvent(new Event('change', {bubbles: true})); }
+                return s.value === op; }""", [f"{PREFIX}{idx}:", op])
+        if ok is False:
+            raise RuntimeError(f"फ़िल्टर row {idx+1} में '{op}' सेट नहीं हुआ")
+
+
+async def run_job(page, cfg, job, expected_loc):
+    await open_list(page, cfg)
+    info = await read_location(page, cfg)
+    if info and expected_loc and info["value"] != expected_loc:
+        raise RuntimeError("unit बीच में बदल गया (शायद एक ही ID के दूसरे सेशन ने बदला)")
+    await ensure_filters(page)
+    return await page.evaluate(JS_CODE, {
+        "START_DATE": job["start"], "END_DATE": job["end"],
+        "WORKERS": cfg["invoice_workers"], "PAGE_CONC": cfg["parallel_pages"],
+        "PHONE_ONLY": cfg["phone_only"], "SEARCH_WAIT_SEC": 30})
+
+
+# ------------------------------------------------------------------ main async runner
+async def run_all(cfg, user, pwd, plan, sessions, tr, stop):
+    out = tr.out
+    jobs = []
+    for u, s, e in plan:
+        for i, (a, b) in enumerate(segments(s, e)):
+            jid = f"{u['name']}|{a.isoformat()}"
+            jobs.append({"id": jid, "unit": u, "start": a.isoformat(), "end": b.isoformat(),
+                         "month": a.strftime("%Y-%m"),
+                         "path": out / f"invoice_{u['name']}_{a.isoformat()}_to_{b.isoformat()}.csv"})
+    tr.total = len(jobs)
+    tr.line(f"===== नया रन शुरू: {len(plan)} unit, {len(jobs)} jobs, {sessions} सेशन एक साथ =====")
+
+    jq = asyncio.Queue()
+    collected, failed = [], []
+    for j in jobs:
+        tr.ui_q.put(("job_add", j["id"], j["unit"]["name"], f"{j['start']} → {j['end']}"))
+        if j["path"].exists() and j["path"].stat().st_size > 50:
+            collected.extend(read_csv_rows(j["path"]))
+            tr.skipped += 1
+            tr.job(j["id"], "⏭ पहले से बना")
+        else:
+            jq.put_nowait(j)
+    if tr.skipped:
+        tr.line(f"{tr.skipped} jobs पहले से बने हुए थे, छोड़ दिए")
+
+    async with async_playwright() as pw:
+        browser = await launch(pw, cfg, headless=True)
+
+        # पहले एक बार लॉगिन जाँच, ताकि गलत पासवर्ड पर सारे jobs fail न हों
+        if jq.qsize():
+            ctx0 = await browser.new_context()
+            pg0 = await ctx0.new_page()
+            try:
+                await login(pg0, cfg, user, pwd)
+            finally:
+                await ctx0.close()
+            tr.line("लॉगिन जाँच ठीक ✅")
+
+        async def watcher():
+            while not stop.is_set():
+                await asyncio.sleep(0.5)
+            try:
+                await browser.close()
+            except Exception:
+                pass
+
+        wtask = asyncio.ensure_future(watcher())
+
+        async def worker(wid):
+            ctx = page = None
+            logged, current_unit, loc = False, None, None
+            try:
+                while not stop.is_set():
+                    try:
+                        job = jq.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    tag = f"[S{wid+1}] {job['unit']['name']} {job['start']}→{job['end']}"
+                    tr.running += 1
+                    tr.job(job["id"], "🔄 चल रहा")
+                    tr.line(f"शुरू {tag}")
+                    ok = False
+                    for attempt in range(1, cfg["retries"] + 1):
+                        if stop.is_set():
+                            break
+                        try:
+                            if not logged:
+                                if ctx:
+                                    try: await ctx.close()
+                                    except Exception: pass
+                                ctx = await browser.new_context(viewport={"width": 1400, "height": 900})
+                                page = await ctx.new_page()
+                                page.set_default_timeout(60000)
+                                page.on("dialog", lambda d: asyncio.ensure_future(d.accept()))
+                                await login(page, cfg, user, pwd)
+                                logged, current_unit = True, None
+                            if current_unit != job["unit"]["name"]:
+                                loc = await switch_unit(page, cfg, job["unit"])
+                                current_unit = job["unit"]["name"]
+                            t0 = time.time()
+                            res = await run_job(page, cfg, job, loc)
+                            if res.get("error"):
+                                raise RuntimeError(res["error"])
+                            if res.get("incomplete"):
+                                raise RuntimeError("अधूरा: " + (res.get("stopReason") or "?"))
+                            rows = res["rows"]
+                            for r in rows:
+                                r["Unit"], r["Month"] = job["unit"]["name"], job["month"]
+                            write_csv(job["path"], rows, COLS_ALL)
+                            collected.extend(rows)
+                            secs = time.time() - t0
+                            tr.running -= 1; tr.done += 1; ok = True
+                            tr.job(job["id"], "✅ पूरा", len(rows), f"{secs/60:.1f} मि")
+                            tr.line(f"✅ पूरा {tag}: {len(rows)} रो, {secs/60:.1f} मिनट"
+                                    + (" (कोई invoice नहीं)" if res.get("empty") else ""))
+                            break
+                        except Exception as e:
+                            if stop.is_set():
+                                break
+                            tr.line(f"⚠️ {tag} कोशिश {attempt}/{cfg['retries']}: {e}")
+                            logged = False
+                            await asyncio.sleep(3)
+                    if not ok:
+                        tr.running -= 1
+                        if stop.is_set():
+                            tr.job(job["id"], "⏹ रुका")
+                        else:
+                            tr.failed += 1
+                            failed.append(f"{job['unit']['name']} {job['start']}→{job['end']}")
+                            tr.job(job["id"], "❌ fail")
+                            tr.line(f"❌ FAIL {tag}")
+            finally:
+                if ctx:
+                    try: await ctx.close()
+                    except Exception: pass
+
+        n = max(1, min(sessions, jq.qsize() or 1))
+        await asyncio.gather(*[worker(i) for i in range(n)], return_exceptions=True)
+        wtask.cancel()
+        if not stop.is_set():
+            try: await browser.close()
+            except Exception: pass
+
+    # ---- कुल फ़ाइलें ----
+    if collected:
+        by_unit = {}
+        for r in collected:
+            by_unit.setdefault(r["Unit"], []).append(r)
+        for un, rs in by_unit.items():
+            write_csv(out / f"UNIT_{un}_invoice_full.csv", rs, COLS_ALL)
+        uniq = {}
+        for r in collected:
+            k = (r["Unit"], r.get("MRN") or "K" + (r.get("InvoiceId") or ""))
+            if k not in uniq or (not uniq[k].get("Phone") and r.get("Phone")):
+                uniq[k] = r
+        write_csv(out / "ALL_unique_patients_phone.csv", list(uniq.values()), COLS_UNIQ)
+        tr.line(f"📦 कुल रो: {len(collected)} | यूनिक मरीज़: {len(uniq)} | फ़ोल्डर: {out}")
+    if stop.is_set():
+        tr.line("⏹ रन रोक दिया गया (दोबारा Start करोगे तो बने हुए jobs छूट जाएँगे)")
+    elif failed:
+        tr.line("❌ fail jobs: " + ", ".join(failed) + " — दोबारा Start दबाओ, सिर्फ़ यही चलेंगे")
+    else:
+        tr.line("🎉 सब jobs पूरे")
+
+
+async def discover_async(cfg, user, pwd, path):
+    async with async_playwright() as pw:
+        browser = await launch(pw, cfg, headless=False)
+        page = await (await browser.new_context()).new_page()
+        await login(page, cfg, user, pwd)
+        await open_list(page, cfg)
+        info = await page.evaluate("""() => {
+            const o = {selects: [], buttons: []};
+            document.querySelectorAll('select').forEach(s => o.selects.push({id: s.id, name: s.name,
+                visible: !!s.getClientRects().length, value: s.value,
+                options: [...s.options].slice(0, 80).map(x => x.value + ' = ' + x.text.trim())}));
+            document.querySelectorAll('input[type=submit],input[type=button],button,a').forEach(b => {
+                if (/updatePreSettings|branch|location|unit/i.test(b.id + b.name + b.textContent))
+                    o.buttons.push({id: b.id, name: b.name, tag: b.tagName, text: (b.value || b.textContent || '').trim().slice(0, 40)});
+            });
+            return o; }""")
+        path.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+        await page.screenshot(path=str(path.with_suffix(".png")), full_page=True)
+        await browser.close()
+
+
+# ------------------------------------------------------------------ GUI
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = load_cfg()
+        self.units = load_units()
+        self.ui_q = queue.Queue()
+        self.stop = threading.Event()
+        self.busy = False
+        self.out = APP_DIR / self.cfg["output_dir"]
+        root.title("RHIS Extractor — Shalby")
+        root.geometry("1020x820")
+        self.build()
+        self.poll()
+
+    def build(self):
+        r = self.root
+        top = ttk.LabelFrame(r, text=" 1) RHIS लॉगिन ")
+        top.pack(fill="x", padx=10, pady=(10, 4))
+        ttk.Label(top, text="ID:").grid(row=0, column=0, padx=6, pady=6)
+        self.e_user = ttk.Entry(top, width=18); self.e_user.grid(row=0, column=1)
+        ttk.Label(top, text="Password:").grid(row=0, column=2, padx=6)
+        self.e_pwd = ttk.Entry(top, width=18, show="•"); self.e_pwd.grid(row=0, column=3)
+        ttk.Label(top, text="एक साथ सेशन:").grid(row=0, column=4, padx=(18, 6))
+        self.sess = tk.IntVar(value=self.cfg["sessions"])
+        ttk.Spinbox(top, from_=1, to=20, width=4, textvariable=self.sess).grid(row=0, column=5)
+        ttk.Label(top, text="(ज़्यादा = तेज़, पर सर्वर पर भार)", foreground="#64748b").grid(row=0, column=6, padx=6)
+
+        mid = ttk.LabelFrame(r, text=" 2) Unit चुनो और हर unit की तारीख़ सीमा (DD-MM-YYYY) ")
+        mid.pack(fill="x", padx=10, pady=4)
+        bar = ttk.Frame(mid); bar.pack(fill="x", padx=6, pady=4)
+        ttk.Button(bar, text="✔ सब चुनो", command=lambda: self.set_all(True)).pack(side="left")
+        ttk.Button(bar, text="✖ सब हटाओ", command=lambda: self.set_all(False)).pack(side="left", padx=6)
+        ttk.Button(bar, text="पहली चुनी unit की तारीख़ सब चुनी units में लगाओ", command=self.copy_dates).pack(side="left", padx=6)
+
+        grid = ttk.Frame(mid); grid.pack(fill="x", padx=6, pady=4)
+        for c, t in enumerate(("", "Unit", "From", "To")):
+            ttk.Label(grid, text=t, font=("Segoe UI", 9, "bold")).grid(row=0, column=c, padx=6, sticky="w")
+        today = date.today()
+        d_from = date(today.year, 1, 1).strftime("%d-%m-%Y")
+        d_to = today.strftime("%d-%m-%Y")
+        self.rows = []
+        per_col = 5
+        for i, u in enumerate(self.units):
+            col, rr = (i // per_col) * 5, i % per_col + 1
+            v = tk.BooleanVar(value=False)
+            f, t = tk.StringVar(value=d_from), tk.StringVar(value=d_to)
+            ttk.Checkbutton(grid, variable=v).grid(row=rr, column=col)
+            ttk.Label(grid, text=u["name"], width=10).grid(row=rr, column=col + 1, sticky="w")
+            ttk.Entry(grid, textvariable=f, width=11).grid(row=rr, column=col + 2, padx=2, pady=1)
+            ttk.Entry(grid, textvariable=t, width=11).grid(row=rr, column=col + 3, padx=2, pady=1)
+            self.rows.append((u, v, f, t))
+
+        act = ttk.Frame(r); act.pack(fill="x", padx=10, pady=6)
+        self.b_start = ttk.Button(act, text="▶ Start", command=self.start); self.b_start.pack(side="left")
+        self.b_stop = ttk.Button(act, text="⏹ Stop", command=self.on_stop, state="disabled"); self.b_stop.pack(side="left", padx=6)
+        ttk.Button(act, text="📂 output फ़ोल्डर", command=self.open_out).pack(side="left", padx=6)
+        ttk.Button(act, text="📄 process.txt खोलो", command=self.open_log).pack(side="left")
+        self.b_disc = ttk.Button(act, text="🔍 Discover (unit जानकारी)", command=self.discover); self.b_disc.pack(side="right")
+
+        self.lbl = ttk.Label(r, text="तैयार")
+        self.lbl.pack(anchor="w", padx=12)
+        self.pb = ttk.Progressbar(r, mode="determinate"); self.pb.pack(fill="x", padx=10, pady=(2, 6))
+
+        cols = ("unit", "period", "status", "rows", "time")
+        self.tree = ttk.Treeview(r, columns=cols, show="headings", height=11)
+        for c, t, w in (("unit", "Unit", 110), ("period", "तारीख़ सीमा", 220), ("status", "स्थिति", 140),
+                        ("rows", "रो", 80), ("time", "समय", 80)):
+            self.tree.heading(c, text=t); self.tree.column(c, width=w, anchor="w")
+        self.tree.tag_configure("done", foreground="#15803d")
+        self.tree.tag_configure("fail", foreground="#b91c1c")
+        self.tree.tag_configure("run", foreground="#1d4ed8")
+        sb = ttk.Scrollbar(r, command=self.tree.yview); self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(fill="both", expand=True, padx=(10, 0), side="top")
+        self.logbox = scrolledtext.ScrolledText(r, height=9, font=("Consolas", 9), state="disabled")
+        self.logbox.pack(fill="x", padx=10, pady=8)
+
+    # ---- helpers
+    def set_all(self, val):
+        for _, v, _, _ in self.rows:
+            v.set(val)
+
+    def copy_dates(self):
+        chosen = [x for x in self.rows if x[1].get()]
+        if not chosen:
+            return
+        f, t = chosen[0][2].get(), chosen[0][3].get()
+        for _, v, vf, vt in chosen:
+            vf.set(f); vt.set(t)
+
+    def open_out(self):
+        self.out.mkdir(exist_ok=True)
+        os.startfile(self.out) if os.name == "nt" else None
+
+    def open_log(self):
+        p = self.out / "process.txt"
+        if p.exists() and os.name == "nt":
+            os.startfile(p)
+        else:
+            messagebox.showinfo("process.txt", "अभी process.txt नहीं बनी (Start के बाद बनेगी)।")
+
+    def add_log(self, s):
+        self.logbox.configure(state="normal")
+        self.logbox.insert("end", s + "\n")
+        self.logbox.see("end")
+        self.logbox.configure(state="disabled")
+
+    def set_busy(self, b):
+        self.busy = b
+        self.b_start.configure(state="disabled" if b else "normal")
+        self.b_disc.configure(state="disabled" if b else "normal")
+        self.b_stop.configure(state="normal" if b else "disabled")
+
+    # ---- actions
+    def creds(self):
+        u, p = self.e_user.get().strip(), self.e_pwd.get()
+        if not u or not p:
+            messagebox.showwarning("लॉगिन", "ID और Password भरो।")
+            return None
+        return u, p
+
+    def start(self):
+        c = self.creds()
+        if not c:
+            return
+        plan = []
+        for u, v, f, t in self.rows:
+            if not v.get():
+                continue
+            try:
+                s, e = parse_dmy(f.get()), parse_dmy(t.get())
+            except Exception:
+                messagebox.showwarning("तारीख़", f"{u['name']}: तारीख़ DD-MM-YYYY में लिखो।"); return
+            if s > e:
+                messagebox.showwarning("तारीख़", f"{u['name']}: From, To से बड़ी है।"); return
+            plan.append((u, s, e))
+        if not plan:
+            messagebox.showwarning("Unit", "कम से कम एक unit चुनो।"); return
+        total_jobs = sum(len(segments(s, e)) for _, s, e in plan)
+        if not messagebox.askyesno("पक्का?", f"{len(plan)} unit, कुल {total_jobs} महीने-jobs चलेंगे।\nशुरू करें?"):
+            return
+        self.out.mkdir(exist_ok=True)
+        self.tree.delete(*self.tree.get_children())
+        self.stop.clear()
+        self.tr = Tracker(self.out, self.ui_q)
+        self.set_busy(True)
+        threading.Thread(target=self.runner, args=(c[0], c[1], plan, max(1, min(20, int(self.sess.get())))),
+                         daemon=True).start()
+
+    def runner(self, user, pwd, plan, sessions):
+        try:
+            asyncio.run(run_all(self.cfg, user, pwd, plan, sessions, self.tr, self.stop))
+        except Exception as e:
+            self.tr.line("❌ गंभीर एरर: " + str(e))
+            (self.out / "error.txt").write_text(traceback.format_exc(), encoding="utf-8")
+            self.ui_q.put(("fatal", str(e)))
+        finally:
+            self.ui_q.put(("finished",))
+
+    def on_stop(self):
+        if messagebox.askyesno("Stop", "रोकें? चल रहे jobs अधूरे छूट जाएँगे (बने हुए सुरक्षित हैं)।"):
+            self.stop.set()
+
+    def discover(self):
+        c = self.creds()
+        if not c:
+            return
+        self.set_busy(True); self.b_stop.configure(state="disabled")
+        path = APP_DIR / "discover.txt"
+
+        def go():
+            try:
+                asyncio.run(discover_async(self.cfg, c[0], c[1], path))
+                self.ui_q.put(("info", f"discover.txt और discover.png बन गईं:\n{APP_DIR}"))
+            except Exception as e:
+                self.ui_q.put(("fatal", str(e)))
+            finally:
+                self.ui_q.put(("finished",))
+        threading.Thread(target=go, daemon=True).start()
+
+    # ---- UI event loop
+    def poll(self):
+        try:
+            while True:
+                ev = self.ui_q.get_nowait()
+                k = ev[0]
+                if k == "log":
+                    self.add_log(ev[1])
+                elif k == "counts":
+                    _, total, done, failed, running = ev
+                    self.pb.configure(maximum=max(total, 1), value=done + failed)
+                    self.lbl.configure(text=f"कुल {total} | पूरा {done} | बाकी {total - done - failed} | "
+                                            f"चल रहे {running} | fail {failed}")
+                elif k == "job_add":
+                    self.tree.insert("", "end", iid=ev[1], values=(ev[2], ev[3], "⏳ कतार में", "", ""))
+                elif k == "job":
+                    _, jid, st, rows, secs = ev
+                    if self.tree.exists(jid):
+                        tag = "done" if st.startswith("✅") or st.startswith("⏭") else "fail" if st.startswith("❌") else "run"
+                        cur = self.tree.item(jid, "values")
+                        self.tree.item(jid, values=(cur[0], cur[1], st, rows, secs), tags=(tag,))
+                elif k == "fatal":
+                    messagebox.showerror("एरर", ev[1])
+                elif k == "info":
+                    messagebox.showinfo("हो गया", ev[1])
+                elif k == "finished":
+                    self.set_busy(False)
+        except queue.Empty:
+            pass
+        self.root.after(200, self.poll)
+
+
+def main():
+    root = tk.Tk()
+    try:
+        ttk.Style().theme_use("vista" if os.name == "nt" else "clam")
+    except Exception:
+        pass
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
