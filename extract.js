@@ -18,6 +18,8 @@ async (cfg) => {
   const dateHidden = i => document.getElementById(PREFIX + i + ":calendarValueField1InputCurrentDate");
 
   const fail = m => ({ error: m, logs });
+  const prog = o => { window.__prog = o; };
+  prog({ stage: 'start' });
 
   function ajaxBusy() {
     const el = document.getElementById('_viewRoot:status:start');
@@ -62,6 +64,7 @@ async (cfg) => {
   if (!setPortalDate(0, START_DATE) || !setPortalDate(1, END_DATE))
     return fail('पोर्टल में तारीख़ें नहीं भर पाईं');
 
+  prog({ stage: 'search' });
   const oldTable = document.getElementById(TABLE_ID);
   const oldSig = firstRowSig();
   document.getElementById(SEARCH_BTN_ID).click();
@@ -228,6 +231,7 @@ async (cfg) => {
   if (livePage() !== null && livePage() !== 1) return fail('पोर्टल पेज 1 पर नहीं है');
   pageSize = rows1.length;
   addRows(rows1, 1);
+  prog({ stage: 'list', page: 1, rows: results.length });
   pagesLog.push({ page: 1, rows: rows1.length, new: rows1.length, status: 'OK' });
   let listDone = rows1.length < ROWS_PER_PAGE;
 
@@ -274,6 +278,7 @@ async (cfg) => {
           }
           const added = addRows(res.rows, pg);
           pageNo = pg;
+          prog({ stage: 'list', page: pg, rows: results.length });
           pagesLog.push({ page: pg, rows: res.rows.length, new: added, status: res.last ? 'LAST' : 'OK' });
           if (res.last) finished = true;
         }
@@ -290,6 +295,7 @@ async (cfg) => {
           stopReason = `पेज ${p} सत्यापित नहीं हुआ`; incomplete = true; break;
         }
         addRows(rows, p);
+        prog({ stage: 'list', page: p, rows: results.length });
         const isLast = rows.length < pageSize;
         pagesLog.push({ page: p, rows: rows.length, new: rows.length, status: isLast ? 'LAST' : 'OK' });
         if (isLast) break;
@@ -357,7 +363,8 @@ async (cfg) => {
     'TotalInvoiceAmount','PatientPayable','CollectedAmount','InvoiceBalance','TotalDeposit','ServiceNames','Consultant'];
   const PHONE_FIELDS = ['Phone','Phone10','Age'];
   const viewCache = new Map();
-  let nextIdx = 0, failStreak = 0, abort = false;
+  let nextIdx = 0, failStreak = 0, abort = false, doneCount = 0;
+  prog({ stage: 'invoices', done: 0, total: results.length });
 
   function makeNote(row, info, partial) {
     const parts = [];
@@ -399,6 +406,8 @@ async (cfg) => {
       const row = results[i];
       if (!row.InvoiceId) continue;
       await fill(row);
+      doneCount++;
+      prog({ stage: 'invoices', done: doneCount, total: results.length });
     }
   }
   const jobs = [];
