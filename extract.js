@@ -1,6 +1,13 @@
 async (cfg) => {
   // V8 console script का headless रूप: कोई पैनल/alert/CSV नहीं, नतीजा return होता है
   const { START_DATE, END_DATE, WORKERS, PAGE_CONC, PHONE_ONLY, SEARCH_WAIT_SEC } = cfg;
+  // इंतज़ार की सेटिंग (config.json से आती हैं; सर्वर धीमा हो तो बढ़ाओ)
+  const PAGE_WAIT_SEC = cfg.PAGE_WAIT_SEC || 60;        // क्लिक के बाद टेबल बदलने का इंतज़ार
+  const LATE_WAIT_SEC = cfg.LATE_WAIT_SEC || 90;        // टेबल न बदली तो देर से बदलने का अतिरिक्त इंतज़ार
+  const PAGE2_RETRIES = cfg.PAGE2_RETRIES || 6;         // पेज 2 के लिए कोशिशें
+  const NONE_WAIT_SEC = cfg.NONE_WAIT_SEC || 5;         // पेज 2 का लिंक न दिखे तो हर बार इतना रुकना
+  const VERIFY_TRIES = cfg.VERIFY_TRIES || 8;           // हर पेज की जाँच/दोबारा खींचने की कोशिशें
+  const FETCH_TRIES = cfg.FETCH_TRIES || 5;             // पेज/invoice रिक्वेस्ट की कोशिशें
   const PREFIX = "patientInvoicesListPage:searchTable1:";
   const TABLE_ID = 'patientInvoicesListPage:invoicesDataTable';
   const SEARCH_BTN_ID = PREFIX + 'commonSearchButton1';
@@ -158,7 +165,7 @@ async (cfg) => {
     const re = new RegExp('(^|&)' + enc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '=[^&]*');
     const body = tmpl.body.replace(re, (m0, a) => a + enc + '=' + p);
     let lastErr;
-    for (let k = 0; k < 3; k++) {
+    for (let k = 0; k < FETCH_TRIES; k++) {
       try {
         const r = await fetch(tmpl.url, { method: 'POST', credentials: 'include',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body });
@@ -168,7 +175,7 @@ async (cfg) => {
         const n = clean(a?.textContent);
         return { rows: parseRows(doc.body || doc.documentElement),
           act: /^\d+$/.test(n) ? Number(n) : null, ok: /invoicesDataTable|rich-datascr/.test(text) };
-      } catch (e) { lastErr = e; await sleep(800); }
+      } catch (e) { lastErr = e; await sleep(1000 * (k + 1)); }
     }
     throw lastErr;
   }
@@ -177,7 +184,7 @@ async (cfg) => {
     let res = (first && !first.err) ? first : null;
     let fromBatch = !!res && !solo, refetched = false, lastMsg = first?.err ? first.err.message : '';
     let beyondVotes = 0, lastSig = '', weird = false;
-    for (let k = 0; k < 5; k++) {
+    for (let k = 0; k < VERIFY_TRIES; k++) {
       if (!res) {
         try { res = await fetchPage(p); fromBatch = false; refetched = true; }
         catch (e) { lastMsg = e.message; await sleep(500 * (k + 1)); continue; }
@@ -202,46 +209,72 @@ async (cfg) => {
     throw new Error(`पेज ${p} सत्यापित नहीं हो पाया${lastMsg ? ' (' + lastMsg + ')' : ''}`);
   }
 
+  // लौटाता है: 'ok' (अगला पेज खुल गया), 'none' (अगले पेज का लिंक ही नहीं), 'fail' (क्लिक हुआ पर टेबल नहीं बदली)
   async function goNext() {
     const before = firstRowSig();
     const sc = liveScroller();
-    if (!sc) return false;
+    if (!sc) return 'none';
     const cur = livePage() || window.__pg || 1;
     const want = String(cur + 1);
     const target = [...sc.querySelectorAll('td,a,button,span')]
       .filter(e => clean(e.textContent) === want && ![...e.children].some(c => clean(c.textContent) === want))
       .find(e => !e.closest('[aria-disabled="true"], .rich-datascr-act'));
-    if (!target) return false;
+    if (!target) return 'none';
     target.click();
     window.__pg = cur + 1;
-    for (let i = 0; i < 250; i++) {
+    for (let i = 0; i < PAGE_WAIT_SEC * 10; i++) {
       await sleep(100);
       const now = firstRowSig(), pg = livePage();
       if (now && now !== before && (pg === null || pg === cur + 1) && !ajaxBusy()) {
         await sleep(350);
-        if (firstRowSig() === now) return true;
+        if (firstRowSig() === now) return 'ok';
       }
     }
-    return false;
+    return 'fail';
   }
+
+  // InvoiceDate "30/06/2021 22:42" -> "2021-06-30"
+  const isoOf = s => { const m = (s || '').match(/(\d{2})\/(\d{2})\/(\d{4})/); return m ? `${m[3]}-${m[2]}-${m[1]}` : ''; };
+  const outOfRange = rows => rows.filter(r => { const d = isoOf(r.InvoiceDate); return d && (d < START_DATE || d > END_DATE); }).length;
 
   window.__pg = 1;
   const rows1 = readDom();
   if (!rows1.length) return { rows: [], pagesLog: [], empty: true, logs };
   if (livePage() !== null && livePage() !== 1) return fail('पोर्टल पेज 1 पर नहीं है');
+  if (outOfRange(rows1) > 0)
+    return fail('Search का नतीजा चुनी तारीख़ों (' + START_DATE + ' → ' + END_DATE + ') का नहीं दिखा, पहली रो: ' + rows1[0].InvoiceDate);
   pageSize = rows1.length;
   addRows(rows1, 1);
   prog({ stage: 'list', page: 1, rows: results.length });
   pagesLog.push({ page: 1, rows: rows1.length, new: rows1.length, status: 'OK' });
   let listDone = rows1.length < ROWS_PER_PAGE;
 
-  let rows2 = null;
+  let rows2 = null, single10 = false;
   if (!listDone) {
+    const sig1 = firstRowSig();
     hookOn();
-    const ok = await goNext();
+    let g = await goNext();
+    for (let t = 0; t < PAGE2_RETRIES && g !== 'ok'; t++) {
+      if (g === 'fail') {
+        // क्लिक हो चुका था, टेबल देर से बदल रही हो सकती है: 40 सेकंड तक इंतज़ार
+        for (let i = 0; i < LATE_WAIT_SEC * 10; i++) {
+          await sleep(100);
+          if (livePage() === 2 && firstRowSig() !== sig1 && !ajaxBusy()) { await sleep(350); g = 'ok'; break; }
+        }
+        if (g === 'ok') break;
+        window.__pg = 1;
+      } else {
+        await sleep(NONE_WAIT_SEC * 1000);
+      }
+      g = await goNext();
+    }
     hookOff();
-    if (!ok) listDone = true;
-    else {
+    if (g === 'none') {
+      listDone = true; single10 = true;
+      log('पेज 2 का लिंक नहीं मिला: ठीक 10 रो वाला इकलौता पेज माना');
+    } else if (g !== 'ok') {
+      stopReason = 'पेज 2 नहीं खुला (टेबल नहीं बदली), सर्वर धीमा?'; incomplete = true; listDone = true;
+    } else {
       rows2 = readDom();
       if (rows2.length === 0 || countDupes(rows2) > 0 || (livePage() !== null && livePage() !== 2)) {
         stopReason = 'पेज 2 सत्यापित नहीं हुआ'; incomplete = true; listDone = true; rows2 = null;
@@ -288,7 +321,9 @@ async (cfg) => {
     } else {
       let p = 2;
       while (true) {
-        if (!(await goNext())) break;
+        const g = await goNext();
+        if (g === 'none') break;
+        if (g === 'fail') { stopReason = `पेज ${p + 1} नहीं खुला (टेबल नहीं बदली)`; incomplete = true; break; }
         p++; pageNo = p;
         const rows = readDom();
         if (rows.length === 0 || countDupes(rows) > 0 || (livePage() !== null && livePage() !== p)) {
@@ -304,6 +339,9 @@ async (cfg) => {
   }
   hookOff();
   log(`लिस्ट पूरी: ${results.length} रो, mode=${fastMode ? 'fast' : 'normal'}`);
+
+  const badRange = outOfRange(results);
+  if (badRange > 0) { incomplete = true; stopReason = badRange + ' रो चुनी तारीख़ सीमा से बाहर की मिलीं'; }
 
   // अधूरी लिस्ट: Python इस job को दोबारा चलाएगा
   if (incomplete) return { rows: results, pagesLog, incomplete: true, stopReason, logs };
@@ -346,7 +384,7 @@ async (cfg) => {
   }
   async function fetchView(invoiceId) {
     let lastErr = null;
-    for (let k = 0; k < 3; k++) {
+    for (let k = 0; k < FETCH_TRIES; k++) {
       try {
         const r = await fetch(`/rhis/pf/invoiceBillingForm/view/${invoiceId}/`, { credentials: 'include' });
         if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -354,7 +392,7 @@ async (cfg) => {
         if (info) return info;
         lastErr = new Error('हेडर नहीं मिला (सेशन/लॉगिन?)');
       } catch (e) { lastErr = e; }
-      await sleep(600 * (k + 1));
+      await sleep(1000 * (k + 1));
     }
     throw lastErr;
   }
@@ -415,5 +453,5 @@ async (cfg) => {
   await Promise.all(jobs);
 
   if (abort) return { rows: results, pagesLog, incomplete: true, stopReason, logs };
-  return { rows: results, pagesLog, incomplete: false, stopReason, logs };
+  return { rows: results, pagesLog, incomplete: false, stopReason, single10, logs };
 }
