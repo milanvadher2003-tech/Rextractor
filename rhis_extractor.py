@@ -47,6 +47,7 @@ DEFAULT_CFG = {
     "retries": 3,
     "browser_channel": "chrome",   # "chrome" या "msedge"
     "output_dir": "output",
+    "job_timeout_min": 45,         # एक job इससे ज़्यादा अटके तो रोककर दोबारा कोशिश
     "dept_match": "billing",       # unit बदलने पर Department में जिस नाम का हिस्सा चुनना है
     "selectors": {
         "branch": '[id="updatePreSettings:preferencesBranch"]',
@@ -314,6 +315,30 @@ async def ensure_filters(page):
             raise RuntimeError(f"फ़िल्टर row {idx+1} में '{op}' सेट नहीं हुआ")
 
 
+async def heartbeat(page, tr, tag):
+    """हर 30 सेकंड में पेज के अंदर का progress process.txt में लिखता है"""
+    last = None
+    while True:
+        await asyncio.sleep(30)
+        try:
+            p = await page.evaluate("window.__prog || null")
+        except Exception:
+            continue
+        if not p or p == last:
+            continue
+        last = p
+        st = p.get("stage")
+        if st == "search":
+            msg = "Search चल रहा है"
+        elif st == "list":
+            msg = f"लिस्ट पढ़ रहा: पेज {p.get('page')}, अब तक {p.get('rows')} रो"
+        elif st == "invoices":
+            msg = f"invoice पेज: {p.get('done')}/{p.get('total')}"
+        else:
+            msg = str(p)
+        tr.line(f"… {tag}: {msg}")
+
+
 async def run_job(page, cfg, job, expected_loc):
     await open_list(page, cfg)
     info = await read_select(page, cfg["selectors"]["branch"])
@@ -408,7 +433,12 @@ async def run_all(cfg, user, pwd, plan, sessions, tr, stop):
                                 current_unit = job["unit"]["name"]
                                 tr.line(f"🏥 [S{wid+1}] unit सेट: {job['unit']['name']} ({detail})")
                             t0 = time.time()
-                            res = await run_job(page, cfg, job, loc)
+                            hb = asyncio.ensure_future(heartbeat(page, tr, tag))
+                            try:
+                                res = await asyncio.wait_for(run_job(page, cfg, job, loc),
+                                                             timeout=cfg["job_timeout_min"] * 60)
+                            finally:
+                                hb.cancel()
                             if res.get("error"):
                                 raise RuntimeError(res["error"])
                             if res.get("incomplete"):
@@ -427,7 +457,7 @@ async def run_all(cfg, user, pwd, plan, sessions, tr, stop):
                         except Exception as e:
                             if stop.is_set():
                                 break
-                            tr.line(f"⚠️ {tag} कोशिश {attempt}/{cfg['retries']}: {e}")
+                            tr.line(f"⚠️ {tag} कोशिश {attempt}/{cfg['retries']}: {type(e).__name__}: {e}")
                             logged = False
                             await asyncio.sleep(3)
                     if not ok:
