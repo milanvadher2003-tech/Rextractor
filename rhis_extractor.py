@@ -47,12 +47,36 @@ DEFAULT_CFG = {
     "retries": 3,
     "browser_channel": "chrome",   # "chrome" या "msedge"
     "output_dir": "output",
+    "dept_match": "billing",       # unit बदलने पर Department में जिस नाम का हिस्सा चुनना है
     "selectors": {
-        "location": '[id="updatePreSettings:preferencesLocation"]',
+        "branch": '[id="updatePreSettings:preferencesBranch"]',
+        "dept": '[id="updatePreSettings:predeplist"]',
+        "floor": '[id="updatePreSettings:preferencesLocation"]',
         "update_btn": '[id="updatePreSettings:updateCmdNew"]',
     },
 }
-DEFAULT_UNITS = ["Jaipur", "Indore", "Surat", "Mohali", "Vapi", "Jabalpur", "Krishna", "Naroda", "SG"]
+# branch = पोर्टल के "Branch" dropdown की ID (discover.txt से) — पोर्टल की सारी 19 branches
+DEFAULT_UNITS = [
+    {"name": "Jaipur", "branch": "17423461"},
+    {"name": "Indore", "branch": "17423317"},
+    {"name": "Surat", "branch": "17423463"},
+    {"name": "Mohali", "branch": "17423460"},
+    {"name": "Vapi", "branch": "17423464"},
+    {"name": "Jabalpur", "branch": "17423318"},
+    {"name": "Krishna", "branch": "17423313"},
+    {"name": "Naroda", "branch": "17423314"},
+    {"name": "SG", "branch": "17423312"},                      # SHALBY LIMITED
+    {"name": "Shalby International", "branch": "17423474"},
+    {"name": "Vijay Shalby", "branch": "17423315"},
+    {"name": "Vrundavan", "branch": "17423475"},
+    {"name": "Mumbai", "branch": "17423468"},
+    {"name": "Corporate", "branch": "17423467"},
+    {"name": "Jodhpur OPD", "branch": "17423469"},
+    {"name": "Zynova", "branch": "17423465"},
+    {"name": "SOCE Gwalior", "branch": "17423471"},
+    {"name": "SOCE Lucknow", "branch": "17423470"},
+    {"name": "SOCE Rajkot", "branch": "17423473"},
+]
 
 COLS_ALL = ["Unit", "Month", "Page", "Row", "InvoiceId", "InvoiceNo", "VisitNo", "InvoiceDate", "ListStatus",
             "PatientName", "MRN", "Gender", "Sponsor", "Phone", "Phone10", "Age", "CurrentVisit", "PatientType",
@@ -73,13 +97,23 @@ def load_cfg():
 
 
 def load_units():
+    out = [dict(u) for u in DEFAULT_UNITS]
     p = APP_DIR / "units.json"
     if p.exists():
-        return json.loads(p.read_text(encoding="utf-8"))
-    return [{"name": n} for n in DEFAULT_UNITS]
+        for u in json.loads(p.read_text(encoding="utf-8")):
+            hit = next((x for x in out if x["name"].lower() == u["name"].lower()), None)
+            if hit:
+                hit.update({k: v for k, v in u.items() if v})
+            else:
+                out.append(dict(u))
+    return out
 
 
 # ------------------------------------------------------------------ dates
+def safe(name):
+    return re.sub(r"[^0-9A-Za-z]+", "_", name).strip("_")
+
+
 def parse_dmy(s):
     d, m, y = re.split(r"[-/.]", s.strip())
     return date(int(y), int(m), int(d))
@@ -175,46 +209,86 @@ async def open_list(page, cfg):
     await page.wait_for_selector(f'[id="{PREFIX}commonSearchButton1"]', timeout=30000, state="attached")
 
 
-async def read_location(page, cfg):
+async def read_select(page, selector):
     return await page.evaluate(
         """(sel) => { const s = document.querySelector(sel); if (!s) return null;
             return { value: s.value, options: [...s.options].map(o => ({v: o.value, t: o.text.trim()})) }; }""",
-        cfg["selectors"]["location"])
+        selector)
 
 
-def pick_option(unit, options):
-    if unit.get("location"):
+async def set_select(page, selector, value):
+    await page.evaluate(
+        """([sel, v]) => { const s = document.querySelector(sel); s.value = v;
+            s.dispatchEvent(new Event('change', {bubbles: true})); }""", [selector, value])
+
+
+def pick_branch(unit, options):
+    if unit.get("branch"):
         for o in options:
-            if o["v"] == str(unit["location"]):
+            if o["v"] == str(unit["branch"]):
                 return o
     needle = (unit.get("match") or unit["name"]).lower()
-    hits = [o for o in options if needle in o["t"].lower()]
+    hits = [o for o in options if o["v"] and needle in o["t"].lower()]
     if len(hits) == 1:
         return hits[0]
-    raise RuntimeError(f"unit '{unit['name']}' dropdown में {'नहीं मिला' if not hits else 'कई बार मिला'} "
-                       f"(options: {[o['t'] for o in options][:12]}) — units.json में 'location' ID डालो")
+    raise RuntimeError(f"unit '{unit['name']}' Branch dropdown में {'नहीं मिला' if not hits else 'कई बार मिला'} "
+                       f"— units.json में उसकी 'branch' ID डालो")
 
 
 async def switch_unit(page, cfg, unit):
-    """unit बदलकर उसकी location value लौटाता है"""
+    """Branch बदलता है, Department/Floor चुनता है, Update दबाता है। (branch_id, ब्योरा) लौटाता है"""
+    sel = cfg["selectors"]
     await open_list(page, cfg)
-    info = await read_location(page, cfg)
-    if not info:
-        raise RuntimeError("Location dropdown नहीं मिला — 'Discover' बटन चलाकर selectors ठीक करो")
-    target = pick_option(unit, info["options"])
-    if info["value"] != target["v"]:
-        await page.evaluate(
-            """([sel, v]) => { const s = document.querySelector(sel); s.value = v;
-                s.dispatchEvent(new Event('change', {bubbles: true})); }""",
-            [cfg["selectors"]["location"], target["v"]])
-        await page.wait_for_timeout(2500)
-        await page.evaluate("(sel) => document.querySelector(sel).click()", cfg["selectors"]["update_btn"])
-        await page.wait_for_timeout(3000)
+    b = await read_select(page, sel["branch"])
+    if not b:
+        raise RuntimeError("Branch dropdown नहीं मिला — 'Discover' चलाकर selectors जाँचो")
+    target = pick_branch(unit, b["options"])
+    detail = f"branch={target['t']}"
+    if b["value"] != target["v"]:
+        await set_select(page, sel["branch"], target["v"])
+        # a4j: Department/Floor की सूचियाँ नई branch के हिसाब से दोबारा बनती हैं
+        for _ in range(30):
+            await page.wait_for_timeout(500)
+            d = await read_select(page, sel["dept"])
+            if d and any(o["v"] for o in d["options"]):
+                break
+        await page.wait_for_timeout(800)
+
+        d = await read_select(page, sel["dept"])
+        opts = [o for o in d["options"] if o["v"]]
+        if not opts:
+            raise RuntimeError(f"{unit['name']}: Department सूची खाली आई")
+        want = unit.get("dept")
+        pick = next((o for o in opts if o["v"] == str(want)), None) if want else None
+        if not pick:
+            pick = next((o for o in opts if cfg["dept_match"].lower() in o["t"].lower()), opts[0])
+        await set_select(page, sel["dept"], pick["v"])
+        await page.wait_for_timeout(1500)
+        detail += f", dept={pick['t']}"
+
+        f = await read_select(page, sel["floor"])
+        if f:
+            fopts = [o for o in f["options"] if o["v"]]
+            want = unit.get("floor")
+            cur_ok = f["value"] and any(o["v"] == f["value"] for o in fopts)
+            fpick = next((o for o in fopts if o["v"] == str(want)), None) if want else None
+            if fpick:
+                await set_select(page, sel["floor"], fpick["v"])
+            elif not cur_ok and fopts:
+                fpick = fopts[0]
+                await set_select(page, sel["floor"], fpick["v"])
+            else:
+                fpick = next((o for o in fopts if o["v"] == f["value"]), None)
+            await page.wait_for_timeout(1200)
+            detail += f", floor={fpick['t'] if fpick else '?'}"
+
+        await page.evaluate("(sel) => document.querySelector(sel).click()", sel["update_btn"])
+        await page.wait_for_timeout(3500)
     await open_list(page, cfg)
-    again = await read_location(page, cfg)
+    again = await read_select(page, sel["branch"])
     if not again or again["value"] != target["v"]:
-        raise RuntimeError(f"unit बदला नहीं ({unit['name']}): चुना {target['v']}, अभी {again and again['value']}")
-    return target["v"]
+        raise RuntimeError(f"unit बदला नहीं ({unit['name']}): चुनी {target['v']}, अभी {again and again['value']}")
+    return target["v"], detail
 
 
 async def ensure_filters(page):
@@ -242,7 +316,7 @@ async def ensure_filters(page):
 
 async def run_job(page, cfg, job, expected_loc):
     await open_list(page, cfg)
-    info = await read_location(page, cfg)
+    info = await read_select(page, cfg["selectors"]["branch"])
     if info and expected_loc and info["value"] != expected_loc:
         raise RuntimeError("unit बीच में बदल गया (शायद एक ही ID के दूसरे सेशन ने बदला)")
     await ensure_filters(page)
@@ -261,7 +335,7 @@ async def run_all(cfg, user, pwd, plan, sessions, tr, stop):
             jid = f"{u['name']}|{a.isoformat()}"
             jobs.append({"id": jid, "unit": u, "start": a.isoformat(), "end": b.isoformat(),
                          "month": a.strftime("%Y-%m"),
-                         "path": out / f"invoice_{u['name']}_{a.isoformat()}_to_{b.isoformat()}.csv"})
+                         "path": out / f"invoice_{safe(u['name'])}_{a.isoformat()}_to_{b.isoformat()}.csv"})
     tr.total = len(jobs)
     tr.line(f"===== नया रन शुरू: {len(plan)} unit, {len(jobs)} jobs, {sessions} सेशन एक साथ =====")
 
@@ -330,8 +404,9 @@ async def run_all(cfg, user, pwd, plan, sessions, tr, stop):
                                 await login(page, cfg, user, pwd)
                                 logged, current_unit = True, None
                             if current_unit != job["unit"]["name"]:
-                                loc = await switch_unit(page, cfg, job["unit"])
+                                loc, detail = await switch_unit(page, cfg, job["unit"])
                                 current_unit = job["unit"]["name"]
+                                tr.line(f"🏥 [S{wid+1}] unit सेट: {job['unit']['name']} ({detail})")
                             t0 = time.time()
                             res = await run_job(page, cfg, job, loc)
                             if res.get("error"):
@@ -382,7 +457,7 @@ async def run_all(cfg, user, pwd, plan, sessions, tr, stop):
         for r in collected:
             by_unit.setdefault(r["Unit"], []).append(r)
         for un, rs in by_unit.items():
-            write_csv(out / f"UNIT_{un}_invoice_full.csv", rs, COLS_ALL)
+            write_csv(out / f"UNIT_{safe(un)}_invoice_full.csv", rs, COLS_ALL)
         uniq = {}
         for r in collected:
             k = (r["Unit"], r.get("MRN") or "K" + (r.get("InvoiceId") or ""))
@@ -430,7 +505,7 @@ class App:
         self.busy = False
         self.out = APP_DIR / self.cfg["output_dir"]
         root.title("RHIS Extractor — Shalby")
-        root.geometry("1020x820")
+        root.geometry("1180x880")
         self.build()
         self.poll()
 
@@ -455,19 +530,20 @@ class App:
         ttk.Button(bar, text="पहली चुनी unit की तारीख़ सब चुनी units में लगाओ", command=self.copy_dates).pack(side="left", padx=6)
 
         grid = ttk.Frame(mid); grid.pack(fill="x", padx=6, pady=4)
-        for c, t in enumerate(("", "Unit", "From", "To")):
-            ttk.Label(grid, text=t, font=("Segoe UI", 9, "bold")).grid(row=0, column=c, padx=6, sticky="w")
+        for g in range((len(self.units) + 6) // 7):
+            for c, t in enumerate(("", "Unit", "From", "To")):
+                ttk.Label(grid, text=t, font=("Segoe UI", 9, "bold")).grid(row=0, column=g * 5 + c, padx=6, sticky="w")
         today = date.today()
         d_from = date(today.year, 1, 1).strftime("%d-%m-%Y")
         d_to = today.strftime("%d-%m-%Y")
         self.rows = []
-        per_col = 5
+        per_col = 7
         for i, u in enumerate(self.units):
             col, rr = (i // per_col) * 5, i % per_col + 1
             v = tk.BooleanVar(value=False)
             f, t = tk.StringVar(value=d_from), tk.StringVar(value=d_to)
             ttk.Checkbutton(grid, variable=v).grid(row=rr, column=col)
-            ttk.Label(grid, text=u["name"], width=10).grid(row=rr, column=col + 1, sticky="w")
+            ttk.Label(grid, text=u["name"], width=19).grid(row=rr, column=col + 1, sticky="w")
             ttk.Entry(grid, textvariable=f, width=11).grid(row=rr, column=col + 2, padx=2, pady=1)
             ttk.Entry(grid, textvariable=t, width=11).grid(row=rr, column=col + 3, padx=2, pady=1)
             self.rows.append((u, v, f, t))
