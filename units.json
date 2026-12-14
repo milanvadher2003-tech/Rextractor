@@ -1,11 +1,78 @@
 [
-  { "name": "Jaipur" },
-  { "name": "Indore" },
-  { "name": "Surat" },
-  { "name": "Mohali" },
-  { "name": "Vapi" },
-  { "name": "Jabalpur" },
-  { "name": "Krishna" },
-  { "name": "Naroda" },
-  { "name": "SG" }
+  {
+    "name": "Jaipur",
+    "branch": "17423461"
+  },
+  {
+    "name": "Indore",
+    "branch": "17423317"
+  },
+  {
+    "name": "Surat",
+    "branch": "17423463"
+  },
+  {
+    "name": "Mohali",
+    "branch": "17423460"
+  },
+  {
+    "name": "Vapi",
+    "branch": "17423464"
+  },
+  {
+    "name": "Jabalpur",
+    "branch": "17423318"
+  },
+  {
+    "name": "Krishna",
+    "branch": "17423313"
+  },
+  {
+    "name": "Naroda",
+    "branch": "17423314"
+  },
+  {
+    "name": "SG",
+    "branch": "17423312"
+  },
+  {
+    "name": "Shalby International",
+    "branch": "17423474"
+  },
+  {
+    "name": "Vijay Shalby",
+    "branch": "17423315"
+  },
+  {
+    "name": "Vrundavan",
+    "branch": "17423475"
+  },
+  {
+    "name": "Mumbai",
+    "branch": "17423468"
+  },
+  {
+    "name": "Corporate",
+    "branch": "17423467"
+  },
+  {
+    "name": "Jodhpur OPD",
+    "branch": "17423469"
+  },
+  {
+    "name": "Zynova",
+    "branch": "17423465"
+  },
+  {
+    "name": "SOCE Gwalior",
+    "branch": "17423471"
+  },
+  {
+    "name": "SOCE Lucknow",
+    "branch": "17423470"
+  },
+  {
+    "name": "SOCE Rajkot",
+    "branch": "17423473"
+  }
 ]
