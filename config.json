@@ -1,10 +1,19 @@
 {
   "base_url": "http://10.20.0.5",
-  "sessions": 6,
+  "sessions": 4,
   "invoice_workers": 6,
   "parallel_pages": 6,
   "phone_only": false,
   "retries": 3,
   "browser_channel": "chrome",
-  "output_dir": "output"
+  "output_dir": "output",
+  "search_wait_sec": 90,
+  "page_wait_sec": 60,
+  "late_wait_sec": 90,
+  "page2_retries": 6,
+  "none_wait_sec": 5,
+  "verify_tries": 8,
+  "fetch_tries": 5,
+  "nav_timeout_sec": 120,
+  "stall_min": 20
 }
